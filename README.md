@@ -57,6 +57,86 @@ Mở `results/bsroformer/lan_1` trên Drive để nghe `vocals_raw.wav` và
 `instrumental_raw.wav`. Nhạc nền được tính bằng bản trộn trừ giọng hát; nó có thể
 vẫn chứa tiếng khán giả và phần giọng tách chưa hết.
 
+## Cascade: bỏ tiếng khán giả trước, rồi tách giọng
+
+Cách `direct` ở trên đưa thẳng bản trộn vào BS-RoFormer. Model này chưa gặp tiếng khán giả
+khi huấn luyện, nên toàn bộ crowd bị đẩy vào nhạc nền và tiếng hò hét có thể bị nhận nhầm là
+giọng hát. Cách `cascade` tách thành ba nguồn nối tiếp:
+
+```text
+crowd        = model crowd (Mel-Band RoFormer của aufr33/viperx) tách từ bản trộn
+phần còn lại = bản trộn − crowd
+giọng hát    = BS-RoFormer tách từ phần còn lại
+nhạc nền     = phần còn lại − giọng hát
+```
+
+Ba nguồn cộng lại bằng bản trộn. Cần thêm checkpoint và YAML của model crowd:
+
+```python
+!wget -nc -P checkpoints https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v.1.0.4/mel_band_roformer_crowd_aufr33_viperx_sdr_8.7144.ckpt
+!wget -nc -P checkpoints https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v.1.0.4/model_mel_band_roformer_crowd.yaml
+!python run.py separate --pipeline cascade --input "mixture.wav" --model bsroformer --checkpoint "checkpoints/model_bs_roformer_ep_317_sdr_12.9755.ckpt" --model-config "checkpoints/model_bs_roformer_ep_317_sdr_12.9755.yaml" --crowd-checkpoint "checkpoints/mel_band_roformer_crowd_aufr33_viperx_sdr_8.7144.ckpt" --crowd-config "checkpoints/model_mel_band_roformer_crowd.yaml" --output-dir "results/cascade/lan_1"
+```
+
+Đầu ra: `vocals_raw.wav`, `instrumental_raw.wav`, `crowd_raw.wav`, `run_metadata.json`.
+`cascade` chỉ dùng với `--model bsroformer` và không dùng cùng `--reduce-crowd`.
+Chưa xác minh giấy phép của checkpoint crowd; không đăng lại khi chưa rõ quyền.
+
+Giới hạn: model crowd có thể lấy nhầm một phần giọng hát vào `crowd_raw.wav`, và trên một
+số đoạn có vỗ tay thì `direct` cho giọng tốt hơn. Số liệu so sánh nằm trong
+[BAO_CAO_NHAP.md](BAO_CAO_NHAP.md).
+
+## Chạy từ máy local bằng GPU Colab (không cần notebook)
+
+Source nằm trên máy, chỉ runtime GPU là của Colab. Dùng
+[Colab CLI](https://github.com/googlecolab/google-colab-cli) qua `colab_run.ps1`.
+Script hỗ trợ BS-RoFormer với hai cách: `cascade` (mặc định) và `direct`.
+
+Cài một lần, sau đó đăng nhập Google khi CLI yêu cầu (chạy `colab new -s sep --gpu T4`
+và dán mã xác thực):
+
+```powershell
+uv tool install google-colab-cli
+```
+
+Chạy trong PowerShell, từ thư mục gốc project:
+
+```powershell
+.\colab_run.ps1 -InputFile bai_hat.mp3 -OutputDir results\bai_hat
+.\colab_run.ps1 -InputFile bai_hat.mp3 -OutputDir results\bai_hat_direct -Pipeline direct -ReduceCrowd
+```
+
+Script tạo session GPU, upload `audio.py`, `model.py`, `run.py`, `requirements.txt` và file
+đầu vào, cài thư viện, tải checkpoint lên runtime, chạy `run.py`, tải kết quả về
+`-OutputDir`, rồi tắt session để không tốn compute units (kể cả khi có lỗi).
+
+| Tham số | Ý nghĩa |
+| --- | --- |
+| `-InputFile` | File âm thanh local cần tách: WAV, FLAC hoặc MP3 (bắt buộc) |
+| `-OutputDir` | Thư mục local nhận kết quả, phải chưa tồn tại (bắt buộc) |
+| `-Pipeline` | `cascade` (mặc định) hoặc `direct` |
+| `-ReduceCrowd` | Áp spectral gate sau khi tách; chỉ dùng với `direct` |
+| `-CrowdSample` | File chỉ chứa tiếng khán giả; chỉ dùng cùng `-ReduceCrowd` |
+| `-Gpu` | Loại GPU, mặc định `T4`; `L4`, `A100`... tùy gói |
+| `-Session` | Tên session Colab, mặc định `sep` |
+| `-KeepSession` | Không tắt session khi xong, để chạy lại nhanh hơn |
+
+Lưu ý:
+
+- Mỗi runtime mới phải cài lại thư viện và tải lại checkpoint (khoảng 639 MB cho
+  BS-RoFormer, thêm model crowd khi dùng `cascade`), nên lần đầu mất vài phút. Dùng
+  `-KeepSession` để các lần sau bỏ qua bước tải, và chạy `colab stop -s sep` khi xong.
+- Checkpoint được tải vào file `.part` rồi mới đổi tên, và bước tải tự thử lại tối đa 2 lần
+  khi Colab trả lỗi 503 hoặc mất kết nối.
+- Chỉ upload các file Python, `requirements.txt` và đúng một file âm thanh đầu vào,
+  không đồng bộ cả thư mục project hay `data/`.
+- File `colab_run.ps1` lưu UTF-8 có BOM; giữ nguyên bảng mã này, nếu không Windows
+  PowerShell 5.1 đọc sai tiếng Việt.
+- Nếu tự gọi `colab` từ Git Bash, đặt `MSYS_NO_PATHCONV=1` và `PYTHONUTF8=1` để tránh
+  lỗi đổi đường dẫn `/content/...` và lỗi mã hóa tiếng Việt. Script đã tự đặt hai biến này.
+- Đã chạy thử trên T4 với đoạn 7,08 giây và một bài hát 2 phút 45 giây. Chưa thử
+  `-CrowdSample`.
+
 ## Tách bằng Spleeter
 
 Chạy ô chuẩn bị Spleeter trong notebook để có backend `/content/spleeter_backend_459c765`

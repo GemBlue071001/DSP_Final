@@ -1,5 +1,7 @@
 # Research: Tách âm thanh concert
 
+> **Cập nhật phạm vi (2026-12-14):** nhánh `main` chỉ giữ luồng cascade (model crowd rồi BS-RoFormer, ba nguồn giọng/nhạc nền/khán giả). Spleeter, BS-RoFormer tách trực tiếp, spectral gate và notebook nằm ở nhánh `legacy/direct-pipelines`. Tài liệu này là kế hoạch ban đầu nên còn mô tả các luồng đó; xem `README.md` và `FLOW.md` ở thư mục gốc cho trạng thái hiện tại.
+
 ## Âm thanh và tái tạo
 
 **Decision:** Dùng PyTorch STFT/iSTFT với cửa sổ Hann tuần hoàn, FFT/cửa sổ 2.048,

@@ -1,5 +1,7 @@
 # Implementation Plan: Tách âm thanh concert
 
+> **Cập nhật phạm vi (2026-12-14):** nhánh `main` chỉ giữ luồng cascade (model crowd rồi BS-RoFormer, ba nguồn giọng/nhạc nền/khán giả). Spleeter, BS-RoFormer tách trực tiếp, spectral gate và notebook nằm ở nhánh `legacy/direct-pipelines`. Tài liệu này là kế hoạch ban đầu nên còn mô tả các luồng đó; xem `README.md` và `FLOW.md` ở thư mục gốc cho trạng thái hiện tại.
+
 **Branch**: Không có Git branch | **Date**: 2026-12-08 | **Spec**: [spec.md](spec.md)
 
 **Input**: Đặc tả `specs/001-concert-audio-separation/spec.md`.

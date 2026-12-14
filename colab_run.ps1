@@ -1,16 +1,12 @@
-﻿# Chạy run.py (BS-RoFormer, direct hoặc cascade) từ source local trên GPU Colab bằng Colab CLI, không cần notebook.
+﻿# Chạy run.py (cascade: bỏ tiếng khán giả trước, rồi tách giọng) từ source local trên GPU Colab bằng Colab CLI, không cần notebook.
 # Cần: `colab` đã cài và đăng nhập (uv tool install google-colab-cli; chạy `colab new` một lần để đăng nhập).
 #
 # Ví dụ:
-#   .\colab_run.ps1 -InputFile bai_hat.mp3 -OutputDir results\bai_hat                       # cascade (mặc định)
-#   .\colab_run.ps1 -InputFile bai_hat.mp3 -OutputDir results\bai_hat_d -Pipeline direct -ReduceCrowd
+#   .\colab_run.ps1 -InputFile bai_hat.mp3 -OutputDir results\bai_hat
 
 param(
     [Parameter(Mandatory = $true)][string]$InputFile,       # file âm thanh local cần tách
     [Parameter(Mandatory = $true)][string]$OutputDir,   # thư mục local nhận kết quả (phải chưa tồn tại)
-    [ValidateSet("cascade", "direct")][string]$Pipeline = "cascade",  # cascade: bỏ crowd rồi tách giọng; direct: tách thẳng
-    [switch]$ReduceCrowd,                               # áp spectral gate sau khi tách (chỉ với direct)
-    [string]$CrowdSample,                               # file chỉ chứa tiếng khán giả (tùy chọn)
     [string]$Gpu = "T4",                                # T4, L4, A100... tùy gói
     [string]$Session = "sep",                           # tên session Colab
     [switch]$KeepSession                                # không tắt session khi xong
@@ -57,14 +53,10 @@ if (-not (Get-Command colab -ErrorAction SilentlyContinue)) {
 }
 if (-not (Test-Path $InputFile)) { throw "Không thấy file đầu vào: $InputFile" }
 if (Test-Path $OutputDir) { throw "Thư mục đầu ra đã tồn tại: $OutputDir (chọn thư mục mới)" }
-if ($CrowdSample -and -not $ReduceCrowd) { throw "-CrowdSample chỉ dùng cùng -ReduceCrowd" }
-if ($Pipeline -eq "cascade" -and $ReduceCrowd) { throw "cascade đã tách crowd; dùng -ReduceCrowd cùng -Pipeline direct" }
-if ($CrowdSample -and -not (Test-Path $CrowdSample)) { throw "Không thấy file crowd: $CrowdSample" }
 
 $stamp = Get-Date -Format "yyyyMMdd_HHmmss"
 $RemoteOut = "out/run_$stamp"   # tên mới mỗi lần để run.py không báo "Đầu ra đã tồn tại"
 $inputName = Split-Path $InputFile -Leaf
-$crowdName = if ($CrowdSample) { Split-Path $CrowdSample -Leaf } else { $null }
 
 try {
     # 1. Tạo session GPU nếu chưa có.
@@ -82,7 +74,6 @@ try {
         Run-Colab upload -s $Session (Join-Path $Root $f) "$Remote/$f"
     }
     Run-Colab upload -s $Session $InputFile "$Remote/$inputName"
-    if ($CrowdSample) { Run-Colab upload -s $Session $CrowdSample "$Remote/$crowdName" }
 
     # 3. Cài thư viện.
     Write-Host ">> Cài thư viện..."
@@ -90,8 +81,7 @@ try {
 
     # 4. Tải checkpoint nếu chưa có (khoảng 639 MB).
     Write-Host ">> Kiểm tra/tải checkpoint..."
-    $urls = "'$CkptUrl', '$CfgUrl'"
-    if ($Pipeline -eq "cascade") { $urls += ", '$CrowdBase/$CrowdModelFile.ckpt', '$CrowdBase/$CrowdModelCfgFile.yaml'" }
+    $urls = "'$CkptUrl', '$CfgUrl', '$CrowdBase/$CrowdModelFile.ckpt', '$CrowdBase/$CrowdModelCfgFile.yaml'"
     Exec-Remote @"
 import os, subprocess
 os.chdir('$Remote')
@@ -111,19 +101,15 @@ print(os.listdir('checkpoints'))
 
     # 5. Chạy run.py trên runtime.
     Write-Host ">> Chạy run.py trên GPU..."
-    $crowdArgs = ""
-    if ($Pipeline -eq "cascade") {
-        $crowdArgs += ", '--pipeline', 'cascade', '--crowd-checkpoint', 'checkpoints/$CrowdModelFile.ckpt', '--crowd-config', 'checkpoints/$CrowdModelCfgFile.yaml'"
-    }
-    if ($ReduceCrowd) { $crowdArgs += ", '--reduce-crowd'" }
-    if ($CrowdSample) { $crowdArgs += ", '--crowd-sample', '$crowdName'" }
     Exec-Remote @"
 import os, subprocess, sys
 os.chdir('$Remote')
-cmd = ['python', 'run.py', 'separate', '--input', '$inputName', '--model', 'bsroformer',
+cmd = ['python', 'run.py', 'separate', '--input', '$inputName',
        '--checkpoint', 'checkpoints/$CkptName.ckpt',
        '--model-config', 'checkpoints/$CkptName.yaml',
-       '--output-dir', '$RemoteOut'$crowdArgs]
+       '--crowd-checkpoint', 'checkpoints/$CrowdModelFile.ckpt',
+       '--crowd-config', 'checkpoints/$CrowdModelCfgFile.yaml',
+       '--output-dir', '$RemoteOut']
 r = subprocess.run(cmd, capture_output=True, text=True)
 print(r.stdout[-3000:])
 print(r.stderr[-3000:])
@@ -134,9 +120,7 @@ if r.returncode != 0:
     # 6. Tải kết quả về.
     Write-Host ">> Tải kết quả về $OutputDir ..."
     New-Item -ItemType Directory -Path $OutputDir | Out-Null
-    $files = @("vocals_raw.wav", "instrumental_raw.wav", "run_metadata.json")
-    if ($Pipeline -eq "cascade") { $files += "crowd_raw.wav" }
-    if ($ReduceCrowd) { $files += "vocals_clean.wav", "instrumental_clean.wav", "crowd_reduction.json" }
+    $files = @("vocals_raw.wav", "instrumental_raw.wav", "crowd_raw.wav", "run_metadata.json")
     foreach ($f in $files) {
         Run-Colab download -s $Session "$Remote/$RemoteOut/$f" (Join-Path $OutputDir $f)
     }

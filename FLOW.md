@@ -1,33 +1,26 @@
-# Luồng xử lý dự kiến
+# Luồng xử lý
 
-> Có thể tách hai nguồn (direct) hoặc ba nguồn giọng/nhạc nền/crowd (cascade), giảm crowd
-> bằng spectral gate và tính SI-SDR khi có tham chiếu.
+> Tách bản trộn thành giọng hát, nhạc nền và tiếng khán giả bằng cascade.
+> Spleeter, BS-RoFormer tách trực tiếp và spectral gate nằm ở nhánh `legacy/direct-pipelines`.
 
-1. Đọc WAV/FLAC/MP3, giữ mono/stereo và chuyển về 44,1 kHz; chuẩn bị dữ liệu
-   tham chiếu, chọn model và checkpoint. Có thể ghi kết quả thành WAV số thực.
-   `prepare_music` cộng drums + bass + other, tùy chọn áp cùng RIR, rồi dùng
-   chung hệ số chống clipping cho bản trộn và hai tham chiếu. `mix_crowd` thêm
-   crowd ở −5/0/+5 dB hoặc không thêm; trả thông tin đoạn, split, nguồn và seed.
-   Notebook chọn split trước khi trộn, tạo mẫu có vang và lưu mix, hai tham chiếu
-   cùng metadata vào thư mục riêng trong `results/simulated`.
-2. Tự triển khai STFT/iSTFT và kiểm tra tái tạo với mask bằng 1; khi tích hợp
-   Spleeter phải khớp cấu hình gốc 4.096/1.024; BS-RoFormer dùng cấu hình gốc.
-   STFT/iSTFT 2.048/512 có trong `audio.py`; notebook kiểm tra mask bằng 1,
-   độ dài, NOLA và sai số, lưu kết quả vào `results/stft_check.json`.
-3. Chuẩn bị checkpoint, dùng `model.py` và `run.py separate` tách hai nguồn.
-   Spleeter xuất accompaniment trực tiếp; BS-RoFormer lấy mix trừ vocals.
-   Cả hai đầu ra có thể còn tiếng khán giả; không tự train model.
-   Với `--pipeline cascade` (chỉ BS-RoFormer), `CascadeSeparator` tách ba nguồn nối tiếp:
+1. **Đọc âm thanh.** `read_audio` (`audio.py`) đọc WAV/FLAC/MP3 (MP3 qua FFmpeg khi cần),
+   giữ mono/stereo và đổi về 44,1 kHz bằng `resample_poly`. Dữ liệu phải hữu hạn, không rỗng.
+2. **Nạp hai model** bằng `CascadeSeparator` (`model.py`): model crowd (Mel-Band RoFormer,
+   aufr33/viperx) và BS-RoFormer (viperx). Cả hai chạy qua MSST, giữ cấu hình YAML gốc của
+   checkpoint; không tự train model.
+3. **Tách ba nguồn nối tiếp** (`CascadeSeparator.separate`):
    `crowd = model crowd(mix)`; `phần còn lại = mix − crowd`;
    `vocals = BS-RoFormer(phần còn lại)`; `instrumental = phần còn lại − vocals`.
-   Ba nguồn cộng lại bằng mix. Lý do: BS-RoFormer chưa gặp tiếng khán giả khi huấn luyện
-   nên đẩy crowd vào nhạc nền và có thể nhận nhầm tiếng hò hét là giọng hát. Model crowd
-   có thể lấy nhầm một phần giọng; cascade không dùng cùng `--reduce-crowd`.
-   `colab_run.ps1` chạy bước này từ máy local trên GPU Colab (mặc định cascade).
-4. Lưu các nguồn thô (thêm `crowd_raw.wav` với cascade). Nếu bật giảm crowd, ước lượng phổ từ mẫu crowd được cung cấp
-   hoặc từ chính đầu ra, làm mượt mask và lưu thêm hai nguồn sau xử lý. Gate có
-   thể làm mất nhạc; tham số 0,3/0,5 được chọn sơ bộ trên một đoạn validation.
-5. Ghi thiết bị, độ dài và thời gian tách/giảm crowd vào `run_metadata.json`.
-   Với dữ liệu có tham chiếu, đo SI-SDR trước/sau và Δ cho từng nguồn; kiểm tra
-   cả điều kiện không crowd. Notebook tổng hợp ma trận và báo cáo từ kết quả đã
-   xác minh; với concert thật, người nghe ghi nhận lỗi, không tính SI-SDR.
+   Ba nguồn cộng lại bằng mix. Nhạc nền không do model nào xuất ra mà là phần dư sau các
+   phép trừ, nên sai sót của hai model đều dồn vào đó. BS-RoFormer chưa gặp tiếng khán giả
+   khi huấn luyện nên dễ nhận nhầm tiếng hò hét là giọng hát; bỏ crowd trước giúp tránh lỗi
+   này. Model crowd có thể lấy nhầm một phần giọng vào crowd.
+4. **Ghi kết quả** (`run.py`): `vocals_raw.wav`, `instrumental_raw.wav`, `crowd_raw.wav` dạng WAV
+   số thực, cùng `run_metadata.json` (thiết bị, độ dài, thời gian nạp model và tách, đường dẫn
+   checkpoint). Không ghi đè: thư mục đầu ra phải chưa có các file này.
+5. **Chạy từ máy local.** `colab_run.ps1` tạo session GPU qua Colab CLI, upload source và file
+   âm thanh, cài thư viện, tải checkpoint, chạy `run.py`, tải kết quả về rồi tắt session.
+
+Công cụ đo (không nằm trong luồng chạy): `audio.py` có `prepare_music` và `mix_crowd` để tạo bản
+trộn mô phỏng với tham chiếu, `stft`/`istft` tự viết (`test_stft.py` kiểm tra tái tạo) và `si_sdr`
+để chấm từng nguồn khi có tham chiếu. Với concert thật không có tham chiếu, chỉ nghe và ghi nhận lỗi.

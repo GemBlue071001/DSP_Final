@@ -6,7 +6,6 @@ import tempfile
 
 import numpy as np
 from scipy.signal import fftconvolve, resample_poly
-from scipy.ndimage import uniform_filter
 import soundfile as sf
 import torch
 import torch.nn.functional as F
@@ -194,27 +193,6 @@ def istft(spectrum, length):
     window = torch.hann_window(FFT_SIZE, periodic=True, dtype=spectrum.real.dtype, device=spectrum.device)
     signal = torch.istft(spectrum, FFT_SIZE, HOP_SIZE, window=window, center=True, length=length)
     return signal.transpose(0, 1).cpu().numpy()
-
-
-def reduce_crowd(samples, crowd_sample=None, *, strength=0.3, floor=0.5):
-    """Giảm phổ theo mẫu crowd hoặc phân vị thấp của chính tín hiệu."""
-    if not 0 <= strength <= 1 or not 0 <= floor <= 1:
-        raise ValueError("strength và floor phải nằm trong khoảng 0–1")
-    spectrum = stft(samples)
-    magnitude = spectrum.abs().numpy()
-    if crowd_sample is None:
-        noise = np.percentile(magnitude, 20, axis=2, keepdims=True)
-    else:
-        crowd_sample = np.asarray(crowd_sample, dtype=np.float32)
-        noise_magnitude = stft(crowd_sample).abs().numpy()
-        if not np.any(noise_magnitude):
-            raise ValueError("Mẫu crowd im lặng, không thể ước lượng nhiễu")
-        noise = np.median(noise_magnitude, axis=2, keepdims=True)
-        if noise.shape[0] != magnitude.shape[0]:
-            noise = np.repeat(noise, 2, axis=0) if noise.shape[0] == 1 else noise.mean(axis=0, keepdims=True)
-    mask = 1.0 - strength * noise / (magnitude + 1e-8)
-    mask = uniform_filter(np.clip(mask, floor, 1.0), size=(1, 3, 5), mode="nearest")
-    return istft(spectrum * torch.from_numpy(mask.astype(np.float32)), len(samples))
 
 
 def si_sdr(reference, estimate):

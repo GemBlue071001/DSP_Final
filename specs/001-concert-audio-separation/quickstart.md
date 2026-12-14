@@ -16,7 +16,7 @@ Giao diện dòng lệnh: [contracts/cli.md](contracts/cli.md).
 
 ## Kiểm tra và đánh giá
 
-- `test_stft.py` kiểm tra tái tạo STFT → mask bằng 1 → iSTFT.
+- Kiểm tra tái tạo STFT → mask bằng 1 → iSTFT (`test_stft.py` và mục 7 của notebook) nằm ở nhánh `legacy/direct-pipelines`.
 - Với dữ liệu có nguồn tham chiếu, dùng `prepare_music` và `mix_crowd` để tạo bản trộn mô phỏng
   (SNR −5/0/+5 dB hoặc không crowd) và `si_sdr` để chấm từng nguồn. Không tự điền số liệu
   trước khi chạy; không mặc định +1 dB đã đạt.

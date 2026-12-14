@@ -22,5 +22,5 @@
    âm thanh, cài thư viện, tải checkpoint, chạy `run.py`, tải kết quả về rồi tắt session.
 
 Công cụ đo (không nằm trong luồng chạy): `audio.py` có `prepare_music` và `mix_crowd` để tạo bản
-trộn mô phỏng với tham chiếu, `stft`/`istft` tự viết (`test_stft.py` kiểm tra tái tạo) và `si_sdr`
+trộn mô phỏng với tham chiếu, `stft`/`istft` tự viết (bước kiểm tra tái tạo nằm ở nhánh legacy) và `si_sdr`
 để chấm từng nguồn khi có tham chiếu. Với concert thật không có tham chiếu, chỉ nghe và ghi nhận lỗi.

@@ -116,6 +116,6 @@ Dữ liệu và checkpoint không nằm trong repository; `data/`, `results/` v�
 - Concert thật: tự chọn bản ghi có quyền sử dụng phù hợp; [Live Music Archive](https://archive.org/details/etree)
   là một nguồn tham khảo.
 
-Kiểm tra điều kiện sử dụng của từng nguồn. `test_stft.py` kiểm tra tái tạo STFT–iSTFT.
-Các bước mô phỏng dữ liệu, đo SI-SDR và tạo báo cáo trước đây nằm trong notebook của
+Kiểm tra điều kiện sử dụng của từng nguồn. `test.py`, `test_stft.py` (kiểm tra tái tạo STFT–iSTFT)
+và các bước mô phỏng dữ liệu, đo SI-SDR và tạo báo cáo trước đây nằm trong notebook của
 nhánh `legacy/direct-pipelines`; nhánh `main` chưa có lệnh chạy riêng cho các bước này.

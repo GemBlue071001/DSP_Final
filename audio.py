@@ -9,7 +9,6 @@ from scipy.signal import fftconvolve, resample_poly
 from scipy.ndimage import uniform_filter
 import soundfile as sf
 import torch
-import torch.nn.functional as F
 
 
 SAMPLE_RATE = 44100
@@ -168,32 +167,74 @@ def mix_crowd(vocals, instrumental, crowd=None, snr_db=None, *, seed=0,
     return mixture * gain, vocals * gain, instrumental * gain, info
 
 
-def stft(samples):
-    """Chuyển mảng (số mẫu, số kênh) thành phổ phức (kênh, tần số, khung)."""
+def hann_window(size):
+    """Cửa sổ Hann tuần hoàn: w[n] = 0,5 − 0,5·cos(2πn/N)."""
+    return 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(size) / size)
+
+
+def stft(samples, n_fft=FFT_SIZE, hop=HOP_SIZE, pad_mode="reflect"):
+    """Chuyển mảng (số mẫu, số kênh) thành phổ phức (kênh, tần số, khung).
+
+    Tự chia khung, nhân cửa sổ Hann rồi lấy FFT thực từng khung. Tín hiệu được
+    đệm n_fft/2 mẫu ở hai đầu để khung thứ m có tâm tại mẫu m·hop.
+    pad_mode là "reflect" (đệm phản chiếu) hoặc "constant" (đệm 0, dùng cho Spleeter).
+    """
     samples = np.asarray(samples, dtype=np.float32)
     if samples.ndim != 2 or samples.shape[0] == 0 or samples.shape[1] not in (1, 2):
         raise ValueError("Âm thanh phải có dạng (số mẫu, 1 hoặc 2 kênh) và không rỗng")
     if not np.isfinite(samples).all():
         raise ValueError("Âm thanh chứa giá trị không hợp lệ")
 
-    signal = torch.from_numpy(samples.T.copy())
-    if signal.shape[-1] <= FFT_SIZE // 2:
-        signal = F.pad(signal, (0, FFT_SIZE // 2 + 1 - signal.shape[-1]))
-    window = torch.hann_window(FFT_SIZE, periodic=True, dtype=signal.dtype, device=signal.device)
-    return torch.stft(signal, FFT_SIZE, HOP_SIZE, window=window, center=True, return_complex=True)
+    signal = samples.T.astype(np.float64)
+    half = n_fft // 2
+    # Đệm phản chiếu cần tín hiệu dài hơn phần đệm, nên đoạn quá ngắn được thêm 0 ở cuối.
+    if pad_mode == "reflect" and signal.shape[1] <= half:
+        signal = np.pad(signal, ((0, 0), (0, half + 1 - signal.shape[1])))
+    signal = np.pad(signal, ((0, 0), (half, half)), mode=pad_mode)
+
+    frame_count = 1 + (signal.shape[1] - n_fft) // hop
+    window = hann_window(n_fft)
+    spectrum = np.empty((signal.shape[0], half + 1, frame_count), dtype=np.complex64)
+    for index in range(frame_count):
+        frame = signal[:, index * hop:index * hop + n_fft]
+        spectrum[:, :, index] = np.fft.rfft(frame * window, axis=1)
+    return torch.from_numpy(spectrum)
 
 
-def istft(spectrum, length):
-    """Tái tạo âm thanh và cắt về đúng số mẫu ban đầu."""
+def istft(spectrum, length, n_fft=FFT_SIZE, hop=HOP_SIZE):
+    """Tái tạo âm thanh bằng cộng chồng lấp (overlap-add) và cắt về đúng số mẫu.
+
+    Mỗi khung được biến đổi ngược, nhân lại cửa sổ rồi cộng vào đúng vị trí;
+    sau đó chia cho tổng bình phương cửa sổ tại từng mẫu.
+    """
     if not isinstance(spectrum, torch.Tensor) or not spectrum.is_complex():
         raise ValueError("Phổ phải là tensor phức từ STFT")
-    if spectrum.ndim != 3 or spectrum.shape[0] not in (1, 2) or spectrum.shape[1] != FFT_SIZE // 2 + 1:
-        raise ValueError("Phổ phải có dạng (1 hoặc 2 kênh, 1025 tần số, số khung)")
+    bins = n_fft // 2 + 1
+    if spectrum.ndim != 3 or spectrum.shape[0] not in (1, 2) or spectrum.shape[1] != bins:
+        raise ValueError(f"Phổ phải có dạng (1 hoặc 2 kênh, {bins} tần số, số khung)")
     if not isinstance(length, int) or length <= 0:
         raise ValueError("Độ dài đầu ra phải là số nguyên dương")
-    window = torch.hann_window(FFT_SIZE, periodic=True, dtype=spectrum.real.dtype, device=spectrum.device)
-    signal = torch.istft(spectrum, FFT_SIZE, HOP_SIZE, window=window, center=True, length=length)
-    return signal.transpose(0, 1).cpu().numpy()
+
+    data = spectrum.detach().cpu().numpy()
+    channels, _, frame_count = data.shape
+    window = hann_window(n_fft)
+    total = n_fft + hop * (frame_count - 1)
+    signal = np.zeros((channels, total))
+    weight = np.zeros(total)
+    for index in range(frame_count):
+        start = index * hop
+        frame = np.fft.irfft(data[:, :, index], n=n_fft, axis=1)
+        signal[:, start:start + n_fft] += frame * window
+        weight[start:start + n_fft] += window ** 2
+
+    # Bỏ phần đệm n_fft/2 ở đầu đã thêm trong stft.
+    half = n_fft // 2
+    end = min(half + length, total)
+    if np.any(weight[half:end] < 1e-11):
+        raise ValueError("Cửa sổ và hop không đủ chồng lấp để tái tạo (vi phạm NOLA)")
+    output = np.zeros((length, channels), dtype=np.float32)
+    output[:end - half] = (signal[:, half:end] / weight[half:end]).T
+    return output
 
 
 def reduce_crowd(samples, crowd_sample=None, *, strength=0.3, floor=0.5):

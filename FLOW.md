@@ -10,10 +10,13 @@
    crowd ở −5/0/+5 dB hoặc không thêm; trả thông tin đoạn, split, nguồn và seed.
    Notebook chọn split trước khi trộn, tạo mẫu có vang và lưu mix, hai tham chiếu
    cùng metadata vào thư mục riêng trong `results/simulated`.
-2. Tự triển khai STFT/iSTFT và kiểm tra tái tạo với mask bằng 1; khi tích hợp
-   Spleeter phải khớp cấu hình gốc 4.096/1.024; BS-RoFormer dùng cấu hình gốc.
-   STFT/iSTFT 2.048/512 có trong `audio.py`; notebook kiểm tra mask bằng 1,
-   độ dài, NOLA và sai số, lưu kết quả vào `results/stft_check.json`.
+2. `stft`/`istft` trong `audio.py` tự viết bằng NumPy: đệm n_fft/2 mẫu, chia khung,
+   nhân cửa sổ Hann tuần hoàn, `rfft`; chiều ngược dùng `irfft`, cộng chồng lấp rồi chia
+   cho tổng bình phương cửa sổ. PyTorch chỉ dùng làm kiểu tensor. Mặc định 2.048/512, đệm
+   phản chiếu (spectral gate dùng cấu hình này); Spleeter dùng 4.096/1.024, đệm 0 theo cấu
+   hình gốc. BS-RoFormer và model crowd dùng STFT bên trong MSST, không dùng hai hàm này.
+   `test_stft.py` so với `torch.stft`/`istft` cho cả hai cấu hình; notebook kiểm tra mask
+   bằng 1, độ dài, NOLA và sai số, lưu kết quả vào `results/stft_check.json`.
 3. Chuẩn bị checkpoint, dùng `model.py` và `run.py separate` tách hai nguồn.
    Spleeter xuất accompaniment trực tiếp; BS-RoFormer lấy mix trừ vocals.
    Cả hai đầu ra có thể còn tiếng khán giả; không tự train model.

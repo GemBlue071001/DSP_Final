@@ -8,6 +8,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from audio import istft, stft
+
 
 class SpleeterSeparator:
     """Nạp trọng số Spleeter và tách vocals/accompaniment ở 44,1 kHz."""
@@ -58,14 +60,12 @@ class SpleeterSeparator:
         if not np.isfinite(samples).all():
             raise ValueError("Âm thanh chứa giá trị không hợp lệ")
         channels = samples.shape[1]
-        signal = torch.from_numpy(samples.T.copy()).to(self.device)
-        if channels == 1:
-            signal = signal.repeat(2, 1)
+        stereo = np.repeat(samples, 2, axis=1) if channels == 1 else samples
 
         with torch.inference_mode():
-            spectrum = torch.stft(signal, n_fft=4096, hop_length=1024,
-                                  window=self.model.win, center=True,
-                                  pad_mode="constant", return_complex=True)
+            # STFT/iSTFT tự viết trong audio.py, theo đúng cấu hình Spleeter: Hann 4096,
+            # hop 1024, đệm 0. Phép biến đổi chạy trên CPU, U-Net chạy trên self.device.
+            spectrum = stft(stereo, n_fft=4096, hop=1024, pad_mode="constant").to(self.device)
             low = spectrum[:, :1024, :]
             outputs = {"vocals": [], "accompaniment": []}
             for start in range(0, low.shape[-1], 512):
@@ -82,11 +82,10 @@ class SpleeterSeparator:
             for name, parts in outputs.items():
                 low_source = torch.cat(parts, dim=-1)
                 full_source = F.pad(low_source, (0, 0, 0, 1025))
-                waveform = torch.istft(full_source, n_fft=4096, hop_length=1024,
-                                       window=self.model.win, center=True, length=len(samples))
+                waveform = istft(full_source, len(samples), n_fft=4096, hop=1024)
                 if channels == 1:
-                    waveform = waveform.mean(dim=0, keepdim=True)
-                result[name] = waveform.T.cpu().numpy()
+                    waveform = waveform.mean(axis=1, keepdims=True)
+                result[name] = waveform
         return result["vocals"], result["accompaniment"]
 
 

@@ -14,7 +14,13 @@ from audio import istft, stft
 class SpleeterSeparator:
     """Nạp trọng số Spleeter và tách vocals/accompaniment ở 44,1 kHz."""
 
-    def __init__(self, checkpoint, backend_dir, device="cpu"):
+    def __init__(self, checkpoint, backend_dir, device="cpu", freq_bins=1024):
+        # freq_bins là số bin tần số thấp đưa vào U-Net: 1024 (tới khoảng 11 kHz) như bản
+        # gốc, hoặc 1536 (tới khoảng 16,5 kHz) như cấu hình 2stems-16kHz của Spleeter.
+        # U-Net chỉ gồm phép chập nên cùng một bộ trọng số chạy được cả hai.
+        if freq_bins not in (1024, 1536):
+            raise ValueError("freq_bins phải là 1024 hoặc 1536")
+        self.freq_bins = freq_bins
         backend_dir = Path(backend_dir).resolve()
         if not (backend_dir / "splitter.py").is_file() or not (backend_dir / "unet.py").is_file():
             raise FileNotFoundError("backend_dir phải chứa splitter.py và unet.py của pt-spleeter")
@@ -52,6 +58,9 @@ class SpleeterSeparator:
         torch.save(self.model.cpu().state_dict(), path)
         self.model.to(self.device)
 
+    def close(self):
+        """Không giữ tài nguyên ngoài; có để dùng chung cách gọi với các bộ tách khác."""
+
     def separate(self, samples):
         """Nhận mảng (mẫu, kênh), trả vocals và nhạc nền cùng độ dài."""
         samples = np.asarray(samples, dtype=np.float32)
@@ -66,7 +75,7 @@ class SpleeterSeparator:
             # STFT/iSTFT tự viết trong audio.py, theo đúng cấu hình Spleeter: Hann 4096,
             # hop 1024, đệm 0. Phép biến đổi chạy trên CPU, U-Net chạy trên self.device.
             spectrum = stft(stereo, n_fft=4096, hop=1024, pad_mode="constant").to(self.device)
-            low = spectrum[:, :1024, :]
+            low = spectrum[:, :self.freq_bins, :]
             outputs = {"vocals": [], "accompaniment": []}
             for start in range(0, low.shape[-1], 512):
                 chunk = low[:, :, start:start + 512]
@@ -81,7 +90,8 @@ class SpleeterSeparator:
             result = {}
             for name, parts in outputs.items():
                 low_source = torch.cat(parts, dim=-1)
-                full_source = F.pad(low_source, (0, 0, 0, 1025))
+                # Phần tần số U-Net không xử lý được đặt bằng 0 ở cả hai nguồn.
+                full_source = F.pad(low_source, (0, 0, 0, 2049 - self.freq_bins))
                 waveform = istft(full_source, len(samples), n_fft=4096, hop=1024)
                 if channels == 1:
                     waveform = waveform.mean(axis=1, keepdims=True)
@@ -172,18 +182,26 @@ class CascadeSeparator:
     BS-RoFormer chưa gặp tiếng khán giả khi huấn luyện nên dễ nhận nhầm tiếng
     hò hét là giọng hát; bỏ crowd trước giúp tránh lỗi này. Model crowd có thể
     lấy nhầm một phần giọng hát vào crowd.
+
+    Khi có backend_dir, bộ tách sau model crowd là U-Net Spleeter. Lúc đó nhạc nền
+    là đầu ra của U-Net, nên ba nguồn không còn cộng lại đúng bằng bản trộn.
     """
 
-    def __init__(self, checkpoint, config, crowd_checkpoint, crowd_config, device="cpu"):
+    def __init__(self, checkpoint, config, crowd_checkpoint, crowd_config, device="cpu",
+                 backend_dir=None, freq_bins=1024):
         self.crowd_model = CrowdSeparator(crowd_checkpoint, crowd_config, device=device)
         try:
-            self.vocal_model = BSRoformerSeparator(checkpoint, config, device=device)
+            if backend_dir:
+                self.vocal_model = SpleeterSeparator(checkpoint, backend_dir, device=device,
+                                                     freq_bins=freq_bins)
+            else:
+                self.vocal_model = BSRoformerSeparator(checkpoint, config, device=device)
         except Exception:
             self.crowd_model.close()
             raise
 
     def separate(self, samples):
-        """Trả về (vocals, instrumental, crowd); ba nguồn cộng lại bằng bản trộn."""
+        """Trả về (vocals, instrumental, crowd)."""
         samples = np.asarray(samples, dtype=np.float32)
         crowd = self.crowd_model.separate(samples)
         vocals, instrumental = self.vocal_model.separate(samples - crowd)

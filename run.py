@@ -24,7 +24,9 @@ def main():
     separate.add_argument("--backend-dir", help="Thư mục backend pt-spleeter cho model unet")
     separate.add_argument("--pipeline", choices=("direct", "cascade"), default="direct",
                           help="direct: tách giọng thẳng từ bản trộn; "
-                               "cascade: bỏ crowd trước rồi tách giọng (chỉ với bsroformer)")
+                               "cascade: bỏ crowd trước rồi tách giọng")
+    separate.add_argument("--freq-bins", type=int, choices=(1024, 1536), default=1024,
+                          help="Chỉ cho unet: 1024 tới 11 kHz, 1536 tới 16,5 kHz")
     separate.add_argument("--crowd-checkpoint", help="Checkpoint model crowd cho cascade")
     separate.add_argument("--crowd-config", help="YAML model crowd cho cascade")
     separate.add_argument("--reduce-crowd", action="store_true")
@@ -38,10 +40,10 @@ def main():
             raise ValueError("BS-RoFormer cần --model-config trỏ tới file YAML")
         if args.model == "unet" and not args.backend_dir:
             raise ValueError("Spleeter cần --backend-dir trỏ tới thư mục pt-spleeter")
+        if args.model != "unet" and args.freq_bins != 1024:
+            raise ValueError("--freq-bins chỉ dùng với --model unet")
         cascade = args.pipeline == "cascade"
         if cascade:
-            if args.model != "bsroformer":
-                raise ValueError("cascade chỉ dùng với --model bsroformer")
             if not (args.crowd_checkpoint and args.crowd_config):
                 raise ValueError("cascade cần --crowd-checkpoint và --crowd-config")
             if args.reduce_crowd:
@@ -64,11 +66,14 @@ def main():
         device_name = torch.cuda.get_device_name(0) if device == "cuda" else "CPU"
         print(f"Đang chạy trên {device}...")
         started = time.perf_counter()
-        if args.model == "unet":
-            separator = SpleeterSeparator(args.checkpoint, args.backend_dir, device=device)
-        elif cascade:
+        if cascade:
             separator = CascadeSeparator(args.checkpoint, args.model_config,
-                                         args.crowd_checkpoint, args.crowd_config, device=device)
+                                         args.crowd_checkpoint, args.crowd_config, device=device,
+                                         backend_dir=args.backend_dir if args.model == "unet" else None,
+                                         freq_bins=args.freq_bins)
+        elif args.model == "unet":
+            separator = SpleeterSeparator(args.checkpoint, args.backend_dir, device=device,
+                                          freq_bins=args.freq_bins)
         else:
             separator = BSRoformerSeparator(args.checkpoint, args.model_config, device=device)
         if device == "cuda":
@@ -83,8 +88,7 @@ def main():
                 torch.cuda.synchronize()
             separated = time.perf_counter()
         finally:
-            if args.model == "bsroformer":
-                separator.close()  # cả BSRoformerSeparator và CascadeSeparator
+            separator.close()
         output.mkdir(parents=True, exist_ok=True)
         write_audio(paths[0], vocals)
         write_audio(paths[1], instrumental)
@@ -117,6 +121,7 @@ def main():
             "pipeline": args.pipeline,
             "crowd_checkpoint": str(Path(args.crowd_checkpoint).resolve()) if cascade else None,
             "crowd_config": str(Path(args.crowd_config).resolve()) if cascade else None,
+            "freq_bins": args.freq_bins if args.model == "unet" else None,
             "instrumental_method": ("model_accompaniment" if args.model == "unet"
                                     else "mixture_minus_crowd_minus_vocals" if cascade
                                     else "mixture_minus_vocals"),

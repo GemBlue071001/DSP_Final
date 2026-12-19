@@ -10,6 +10,11 @@
 # Ví dụ:
 #   .\colab_train.ps1                       # 100 bước, 8 bài train, chấm trên validation
 #   .\colab_train.ps1 -Steps 300 -KeepSession
+#   .\colab_train.ps1 -Crowd -Steps 500 -Tracks 40 -Lr 5e-5   # train có trộn tiếng khán giả
+#
+# Với -Crowd: tải một nhóm bản thu split train của CrowdioSet (chỉ CC0/CC-BY, 10–60 giây),
+# bỏ hai bản Freesound 199277 và 365132 đang dùng cho validation/test. Nguồn và giấy phép
+# từng file được ghi vào results/crowd_sources_<thời gian>.csv trên Drive.
 
 param(
     [int]$Steps = 100,
@@ -17,6 +22,8 @@ param(
     [int]$BatchSize = 4,
     [double]$Lr = 1e-5,
     [ValidateSet("validation", "test")][string]$Split = "validation",
+    [switch]$Crowd,                         # trộn tiếng khán giả CrowdioSet khi train
+    [int]$CrowdCount = 24,                  # số bản thu khán giả lấy từ split train của CrowdioSet
     [string]$DriveDir = "/content/drive/MyDrive/DSP-Final",
     [string]$Gpu = "T4",
     [string]$Session = "train",
@@ -63,10 +70,12 @@ foreach ($f in $CrowdFiles) {
 }
 
 $stamp = Get-Date -Format "yyyyMMdd_HHmmss"
-$Finetuned = "$DriveDir/checkpoints/spleeter_finetune_$stamp.pt"
-$TrainLog = "$DriveDir/results/train_$stamp.log"
-$EvalDir = "$DriveDir/results/eval_$stamp"
-$LocalOut = Join-Path $Root "results/colab_train_$stamp"
+$Tag = if ($Crowd) { "crowd_$stamp" } else { $stamp }
+$Finetuned = "$DriveDir/checkpoints/spleeter_finetune_$Tag.pt"
+$TrainLog = "$DriveDir/results/train_$Tag.log"
+$EvalDir = "$DriveDir/results/eval_$Tag"
+$CrowdSources = "$DriveDir/results/crowd_sources_$Tag.csv"
+$LocalOut = Join-Path $Root "results/colab_train_$Tag"
 
 try {
     # 1. Session GPU.
@@ -127,6 +136,40 @@ for name in ('unet.py', 'splitter.py', 'tf2pytorch.py'):
 print('backend:', sorted(os.listdir(backend)))
 "@ 1200 2
 
+    # 4b. Tiếng khán giả để train (CrowdioSet), chỉ khi -Crowd.
+    $crowdArg = ""
+    if ($Crowd) {
+        Write-Host ">> Tải $CrowdCount bản thu khán giả CrowdioSet (split train)..."
+        Exec-Remote @"
+import csv, io, os, pathlib, re, shutil, urllib.parse, urllib.request
+os.chdir('$Remote')
+base = 'https://huggingface.co/datasets/enricguso/crowdioset/resolve/main/'
+meta = list(csv.DictReader(io.StringIO(urllib.request.urlopen(base + 'crowdioset_metadata.csv').read().decode('utf-8'))))
+reserved = {'199277', '365132'}  # bản thu khán giả của validation/test trong evaluate.py
+def usable(row):
+    sound = re.search(r'/sounds/(\d+)/', row['url'])
+    return (row['split'] == 'train' and '-nc' not in row['license']
+            and 10 <= float(row['duration']) <= 60 and (sound is None or sound.group(1) not in reserved))
+rows = sorted((r for r in meta if usable(r)), key=lambda r: int(r['ids']))
+# Chia đều giữa events (vỗ tay, hò reo) và ambiences (tiếng ồn nền đám đông).
+half = $CrowdCount // 2
+chosen = [r for r in rows if r['noise_type'] == 'events'][:$CrowdCount - half] + [r for r in rows if r['noise_type'] == 'ambiences'][:half]
+target = pathlib.Path('data/crowd_train'); target.mkdir(parents=True, exist_ok=True)
+for r in chosen:
+    dest = target / r['final_name']
+    if not dest.is_file():
+        path = 'train/' + r['noise_type'] + '/' + r['final_name']
+        urllib.request.urlretrieve(base + urllib.parse.quote(path), str(dest) + '.part')
+        os.replace(str(dest) + '.part', dest)
+with open('$CrowdSources', 'w', newline='', encoding='utf-8') as f:
+    w = csv.DictWriter(f, fieldnames=list(chosen[0])); w.writeheader(); w.writerows(chosen)
+print(len(chosen), 'bản thu:', sum(r['noise_type'] == 'events' for r in chosen), 'events,',
+      sum(r['noise_type'] == 'ambiences' for r in chosen), 'ambiences;',
+      round(sum(float(r['duration']) for r in chosen)), 'giây')
+"@ 1200 1
+        $crowdArg = ", '--crowd-dir', 'data/crowd_train'"
+    }
+
     # 5. Checkpoint trên Drive: chỉ tải/chuyển khi chưa có.
     Write-Host ">> Kiểm tra checkpoint trên Drive..."
     Exec-Remote @"
@@ -180,7 +223,7 @@ os.chdir('$Remote')
 cmd = ['python', 'train.py', '--data', 'data/MUSDB18-7-WAV',
        '--checkpoint', '$DriveDir/checkpoints/spleeter_2stems_v1_4_0.pt', '--backend-dir', 'backend',
        '--output', '$Finetuned', '--steps', '$Steps', '--tracks', '$Tracks',
-       '--batch-size', '$BatchSize', '--lr', '$Lr']
+       '--batch-size', '$BatchSize', '--lr', '$Lr'$crowdArg]
 with open('$TrainLog', 'w', encoding='utf-8') as log:
     r = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, text=True)
 print(open('$TrainLog', encoding='utf-8').read()[-4000:])
@@ -210,6 +253,7 @@ if r.returncode != 0:
     foreach ($f in "matrix.csv", "phase.csv", "stft_check.json") {
         Run-Colab download -s $Session "$EvalDir/$f" (Join-Path $LocalOut $f)
     }
+    if ($Crowd) { Run-Colab download -s $Session $CrowdSources (Join-Path $LocalOut "crowd_sources.csv") }
     Write-Host ">> Xong. Drive: $Finetuned, $EvalDir. Máy: $LocalOut"
 }
 finally {

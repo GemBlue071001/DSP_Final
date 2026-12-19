@@ -45,8 +45,10 @@
 
 ## Fine-tune thử (`train.py`)
 
-Nạp trọng số Spleeter, trộn giọng với nhạc nền của MUSDB18 7 giây (không thêm khán giả),
-học trên biên độ STFT bằng loss L1 cho cả hai U-Net. BatchNorm giữ thống kê cũ. In loss và
+Nạp trọng số Spleeter, trộn giọng với nhạc nền của MUSDB18 7 giây, học trên biên độ STFT
+bằng loss L1 cho cả hai U-Net. BatchNorm giữ thống kê cũ. Với `--crowd-dir`, 3/4 số mẫu
+được trộn thêm tiếng khán giả (SNR −5/0/5 dB) và mục tiêu nhạc nền là bản trộn − giọng, để
+U-Net đẩy khán giả sang nhạc nền; bản thu khán giả train phải khác bản của validation/test. In loss và
 SI-SDR trước/sau, lưu checkpoint mới. Đây là phép chạy thử để hiểu quy trình, không đủ để
 kết luận mô hình tốt hơn. Bài validation và test của `evaluate.py` không được dùng.
 

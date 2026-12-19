@@ -2,6 +2,10 @@
 
 Mục đích là chạy được và hiểu quy trình train. Vài đoạn 7 giây không đủ để khẳng định
 mô hình tốt hơn: loss trên bài train giảm chưa chắc điểm trên bài test tăng.
+
+Với --crowd-dir, mỗi mẫu train được trộn thêm tiếng khán giả (xem crowd_example). Loss và
+SI-SDR trước/sau in ở cuối vẫn đo trên bài test không có khán giả; muốn xem theo SNR thì
+chạy evaluate.py với checkpoint mới.
 """
 
 import argparse
@@ -15,7 +19,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from audio import prepare_music, read_audio, si_sdr, stft
+from audio import mix_crowd, prepare_music, read_audio, si_sdr, stft
 from model import SpleeterSeparator
 
 
@@ -80,6 +84,36 @@ def average_si_sdr(separator, tracks):
                  for scores in (vocal_scores, instrumental_scores))
 
 
+def load_crowds(folder):
+    """Đọc các bản thu khán giả dùng để train, bỏ bản ngắn hơn một đoạn nhạc 7 giây."""
+    crowds = []
+    for path in sorted(Path(folder).glob("*.wav")):
+        samples = read_audio(path)[0]
+        if len(samples) >= 8 * 44100:
+            crowds.append((path, samples))
+    if not crowds:
+        raise FileNotFoundError(f"Không có bản thu khán giả đủ dài trong {folder}")
+    return crowds
+
+
+def crowd_example(track, crowds):
+    """Trộn ngẫu nhiên tiếng khán giả vào một bài, trả ba phổ biên độ đã cắt.
+
+    Một phần tư số mẫu giữ nguyên không có khán giả, phần còn lại có SNR −5, 0 hoặc 5 dB
+    như evaluate.py. Mục tiêu của nhạc nền là bản trộn − giọng, tức là gồm cả khán giả:
+    lúc tách, mask giọng + mask nhạc nền = 1 nên khán giả buộc phải vào một bên, và ta
+    dạy U-Net đẩy nó sang nhạc nền để giọng sạch hơn.
+    """
+    mixture, vocals, instrumental = track
+    snr = random.choice((None, -5, 0, 5))
+    if snr is not None:
+        path, crowd = random.choice(crowds)
+        mixture, vocals, instrumental, _ = mix_crowd(
+            vocals, instrumental, crowd, snr, seed=random.randrange(2 ** 31),
+            split="train", crowd_source=path)
+    return crop([magnitude(signal) for signal in (mixture, vocals, mixture - vocals)], True)
+
+
 def pick_tracks(folder, count):
     tracks = sorted(path for path in folder.iterdir() if path.is_dir() and path.name not in RESERVED)
     if not tracks:
@@ -100,6 +134,8 @@ def main():
     # Learning rate nhỏ: trọng số đã biết tách, bước lớn dễ phá phần đã học.
     parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument("--crowd-dir", help="Thư mục WAV khán giả để trộn khi train; "
+                                            "không được chứa bản thu dùng cho validation/test")
     args = parser.parse_args()
 
     output = Path(args.output)
@@ -116,6 +152,7 @@ def main():
     test_tracks = [load_track(path) for path in pick_tracks(data / "test", args.eval_tracks)]
     train_spectra = [[magnitude(signal) for signal in track] for track in train_tracks]
     test_spectra = [[magnitude(signal) for signal in track] for track in test_tracks]
+    crowds = load_crowds(args.crowd_dir) if args.crowd_dir else None
 
     # Bắt đầu từ trọng số Spleeter thay vì ngẫu nhiên: cần ít dữ liệu hơn nhiều.
     separator = SpleeterSeparator(args.checkpoint, args.backend_dir, device=device)
@@ -132,7 +169,10 @@ def main():
         for module in model.modules():
             if isinstance(module, nn.BatchNorm2d):
                 module.eval()
-        batch = [crop(random.choice(train_spectra), True) for _ in range(args.batch_size)]
+        if crowds:
+            batch = [crowd_example(random.choice(train_tracks), crowds) for _ in range(args.batch_size)]
+        else:
+            batch = [crop(random.choice(train_spectra), True) for _ in range(args.batch_size)]
         mixture, vocals, instrumental = (torch.stack(parts).to(device) for parts in zip(*batch))
         loss = loss_of(model, mixture, vocals, instrumental)
         optimizer.zero_grad()
@@ -161,6 +201,7 @@ def main():
         "thiet_bi": torch.cuda.get_device_name(0) if device == "cuda" else "CPU",
         "bai_train": [path.name for path in pick_tracks(data / "train", args.tracks)],
         "bai_test": [path.name for path in pick_tracks(data / "test", args.eval_tracks)],
+        "khan_gia_train": [path.name for path, _ in crowds] if crowds else None,
         "loss_theo_buoc": losses,
         "truoc_sau": {label: {"truoc": float(before), "sau": float(after)}
                       for label, before, after in rows},

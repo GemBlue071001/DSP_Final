@@ -66,3 +66,9 @@ python train.py --checkpoint checkpoints/spleeter_2stems_v1_4_0.pt --backend-dir
 
 Cần sẵn `data/MUSDB18-7-WAV/`, `data/crowd/`, `checkpoints/spleeter_2stems_v1_4_0.pt` và
 checkpoint cùng YAML của BS-RoFormer.
+
+`colab_train.ps1` chạy các bước trên từ máy local bằng Colab CLI: mount Google Drive (lần đầu
+mỗi phiên cần cấp quyền trên trình duyệt rồi nhấn Enter), tải MUSDB18 7 giây về runtime, giữ
+checkpoint Spleeter/BS-RoFormer trong `MyDrive/DSP-Final/checkpoints`, chạy `train.py` rồi
+`evaluate.py` (U-Net gốc, U-Net fine-tune, BS-RoFormer). Checkpoint mới, log và kết quả chấm
+nằm trên Drive; log, JSON và CSV được tải về `results/colab_train_<thời gian>`.

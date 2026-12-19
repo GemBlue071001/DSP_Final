@@ -5,6 +5,7 @@ mô hình tốt hơn: loss trên bài train giảm chưa chắc điểm trên b�
 """
 
 import argparse
+import json
 from pathlib import Path
 import random
 import sys
@@ -124,6 +125,7 @@ def main():
     before_loss = (average_loss(model, train_spectra, device), average_loss(model, test_spectra, device))
     before_score = average_si_sdr(separator, test_tracks)
 
+    losses = []
     for step in range(1, args.steps + 1):
         model.train()
         # Batch nhỏ cho thống kê BatchNorm rất nhiễu, nên giữ thống kê đã học.
@@ -136,6 +138,7 @@ def main():
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
+        losses.append(loss.item())
         if step == 1 or step % 10 == 0:
             print(f"bước {step:4}/{args.steps}: loss {loss.item():.4f}", flush=True)
 
@@ -145,14 +148,26 @@ def main():
     output.parent.mkdir(parents=True, exist_ok=True)
     separator.save_checkpoint(output)
 
-    print(f"\n{'':24}{'trước':>10}{'sau':>10}")
-    for label, before, after in (
-            ("loss bài train", before_loss[0], after_loss[0]),
+    rows = (("loss bài train", before_loss[0], after_loss[0]),
             ("loss bài test", before_loss[1], after_loss[1]),
             ("SI-SDR giọng (test)", before_score[0], after_score[0]),
-            ("SI-SDR nhạc nền (test)", before_score[1], after_score[1])):
+            ("SI-SDR nhạc nền (test)", before_score[1], after_score[1]))
+    print(f"\n{'':24}{'trước':>10}{'sau':>10}")
+    for label, before, after in rows:
         print(f"{label:24}{before:10.4f}{after:10.4f}")
-    print(f"Đã lưu: {output}")
+    # Ghi số liệu cạnh checkpoint để biết checkpoint này được train thế nào.
+    summary = {
+        "cau_hinh": vars(args),
+        "thiet_bi": torch.cuda.get_device_name(0) if device == "cuda" else "CPU",
+        "bai_train": [path.name for path in pick_tracks(data / "train", args.tracks)],
+        "bai_test": [path.name for path in pick_tracks(data / "test", args.eval_tracks)],
+        "loss_theo_buoc": losses,
+        "truoc_sau": {label: {"truoc": float(before), "sau": float(after)}
+                      for label, before, after in rows},
+    }
+    output.with_suffix(".json").write_text(json.dumps(summary, ensure_ascii=False, indent=2),
+                                           encoding="utf-8")
+    print(f"Đã lưu: {output} và {output.with_suffix('.json')}")
 
 
 if __name__ == "__main__":

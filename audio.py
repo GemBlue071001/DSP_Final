@@ -258,6 +258,85 @@ def reduce_crowd(samples, crowd_sample=None, *, strength=0.3, floor=0.5):
     return istft(spectrum * torch.from_numpy(mask.astype(np.float32)), len(samples))
 
 
+# --- Lọc khán giả khỏi bản trộn trước khi tách, dựa vào một mẫu chỉ có khán giả ---
+#
+# Mẫu là một đoạn khán giả khác với đoạn có trong bản trộn (khác thời điểm, có thể khác
+# bản thu), nên không trừ trực tiếp được theo sóng: pha và thời điểm không khớp. Cả hai cách
+# dưới đây làm việc trên phổ biên độ, rồi nhân hệ số (0–1) vào phổ phức của bản trộn.
+
+
+def _power(samples):
+    """Phổ công suất trung bình hai kênh, dạng (tần số, khung)."""
+    return (stft(samples).abs().numpy().astype(np.float64) ** 2).mean(axis=0)
+
+
+def wiener_crowd(mixture, crowd_sample, *, floor=0.1):
+    """Lọc Wiener với phổ khán giả lấy từ mẫu.
+
+    1. Phổ khán giả N(f) = công suất trung bình theo thời gian của mẫu.
+    2. Mẫu có độ to khác khán giả trong bản trộn, nên chỉnh mức bằng thống kê cực tiểu:
+       khán giả có mặt suốt đoạn, nên phân vị 10% công suất của bản trộn ở mỗi tần số
+       chủ yếu là khán giả. Hệ số = trung vị theo tần số của tỉ số phân vị 10% giữa bản
+       trộn và mẫu.
+    3. Hệ số Wiener G = max(1 − N/|X|², floor): nơi khán giả chiếm ưu thế thì G nhỏ.
+    Giả định khán giả đều theo thời gian, nên tiếng vỗ tay từng tràng vẫn lọt một phần.
+    """
+    spectrum = stft(mixture)
+    power = (spectrum.abs().numpy().astype(np.float64) ** 2).mean(axis=0)
+    sample_power = _power(crowd_sample)
+    eps = 1e-12
+    ratio = (np.percentile(power, 10, axis=1) + eps) / (np.percentile(sample_power, 10, axis=1) + eps)
+    noise = np.median(ratio) * sample_power.mean(axis=1, keepdims=True)
+    gain = np.clip(1.0 - noise / (power + eps), floor, 1.0)
+    return istft(spectrum * torch.from_numpy(gain.astype(np.float32)), len(mixture))
+
+
+def nmf(V, rank, *, iterations=200, fixed=None, seed=0):
+    """NMF theo độ lệch KL bằng cập nhật nhân (Lee & Seung): V ≈ W·H, mọi phần tử ≥ 0.
+
+    Cột của W là các "mẫu phổ", hàng của H là mức vang của mẫu đó theo thời gian.
+    Nếu có `fixed`, các cột này đứng đầu W và giữ nguyên, chỉ học `rank` cột còn lại.
+    Cột W được chuẩn hóa tổng bằng 1, độ to dồn vào H.
+    """
+    rng = np.random.default_rng(seed)
+    V = np.asarray(V, dtype=np.float64) + 1e-12
+    free = rng.uniform(0.1, 1.0, (V.shape[0], rank))
+    free /= free.sum(axis=0)
+    W = free if fixed is None else np.hstack([fixed, free])
+    start = 0 if fixed is None else fixed.shape[1]
+    H = rng.uniform(0.1, 1.0, (W.shape[1], V.shape[1])) * V.mean()
+    for _ in range(iterations):
+        H *= (W.T @ (V / (W @ H))) / W.sum(axis=0)[:, None]
+        update = ((V / (W @ H)) @ H[start:].T) / H[start:].sum(axis=1)[None, :]
+        W[:, start:] *= update
+        norms = W[:, start:].sum(axis=0) + 1e-12
+        W[:, start:] /= norms
+        H[start:] *= norms[:, None]
+    return W, H
+
+
+def nmf_crowd(mixture, crowd_sample, *, crowd_rank=16, music_rank=8, iterations=200):
+    """NMF có giám sát: học mẫu phổ khán giả từ mẫu, rồi tách bản trộn thành khán giả + nhạc.
+
+    1. NMF trên biên độ của mẫu → W_kg (crowd_rank mẫu phổ vỗ tay, hò reo, ồn nền).
+    2. NMF trên biên độ bản trộn với W = [W_kg cố định, W_nhạc tự do] → H.
+    3. Mask Wiener M = (W_kg·H_kg)² / ((W_kg·H_kg)² + (W_nhạc·H_nhạc)²); giữ X·(1 − M).
+    Khác Wiener ở trên: H_kg đổi theo từng khung, nên tràng vỗ tay to lên thì mask cắt mạnh
+    hơn đúng lúc đó. Trống (nhất là hi-hat) có phổ gần vỗ tay nên có thể bị cắt nhầm.
+    Số mẫu phổ nhạc ít (8) để W_nhạc không "hút" luôn khán giả; nhiều hơn thì giữ nhạc tốt
+    hơn khi không có khán giả nhưng lọc yếu đi. Chọn 16/8 trên bài validation.
+    """
+    spectrum = stft(mixture)
+    magnitude = spectrum.abs().numpy().astype(np.float64).mean(axis=0)
+    sample_magnitude = np.sqrt(_power(crowd_sample))
+    crowd_basis, _ = nmf(sample_magnitude, crowd_rank, iterations=300)
+    W, H = nmf(magnitude, music_rank, iterations=iterations, fixed=crowd_basis)
+    crowd = (W[:, :crowd_rank] @ H[:crowd_rank]) ** 2
+    music = (W[:, crowd_rank:] @ H[crowd_rank:]) ** 2
+    keep = 1.0 - crowd / (crowd + music + 1e-12)
+    return istft(spectrum * torch.from_numpy(keep.astype(np.float32)), len(mixture))
+
+
 def si_sdr(reference, estimate):
     """SI-SDR stereo với hệ số chung; None khi tham chiếu im lặng."""
     reference = np.asarray(reference, dtype=np.float64)

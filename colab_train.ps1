@@ -15,6 +15,11 @@
 # Với -Crowd: tải một nhóm bản thu split train của CrowdioSet (chỉ CC0/CC-BY, 10–60 giây),
 # bỏ hai bản Freesound 199277 và 365132 đang dùng cho validation/test. Nguồn và giấy phép
 # từng file được ghi vào results/crowd_sources_<thời gian>.csv trên Drive.
+#
+#   .\colab_train.ps1 -UseCheckpoint spleeter_finetune_crowd_20261219_164607.pt -Prefilter
+# Không train; chấm checkpoint có sẵn, thêm lọc khán giả trước khi tách. Mẫu "khác" là
+# CrowdioSet train/events/0000054_Initial_Applause.wav (CC0, unfa), không nằm trong 24 bản
+# thu dùng để train và không phải bản thu của validation/test.
 
 param(
     [int]$Steps = 100,
@@ -24,6 +29,8 @@ param(
     [ValidateSet("validation", "test")][string]$Split = "validation",
     [switch]$Crowd,                         # trộn tiếng khán giả CrowdioSet khi train
     [int]$CrowdCount = 24,                  # số bản thu khán giả lấy từ split train của CrowdioSet
+    [string]$UseCheckpoint,                 # tên file .pt có sẵn trong checkpoints/ trên Drive: bỏ qua train, chỉ chấm
+    [switch]$Prefilter,                     # chấm thêm lọc khán giả trước khi tách (oracle, Wiener, NMF)
     [string]$DriveDir = "/content/drive/MyDrive/DSP-Final",
     [string]$Gpu = "T4",
     [string]$Session = "train",
@@ -71,7 +78,8 @@ foreach ($f in $CrowdFiles) {
 
 $stamp = Get-Date -Format "yyyyMMdd_HHmmss"
 $Tag = if ($Crowd) { "crowd_$stamp" } else { $stamp }
-$Finetuned = "$DriveDir/checkpoints/spleeter_finetune_$Tag.pt"
+if ($Prefilter) { $Tag = "prefilter_$Tag" }
+$Finetuned = if ($UseCheckpoint) { "$DriveDir/checkpoints/$UseCheckpoint" } else { "$DriveDir/checkpoints/spleeter_finetune_$Tag.pt" }
 $TrainLog = "$DriveDir/results/train_$Tag.log"
 $EvalDir = "$DriveDir/results/eval_$Tag"
 $CrowdSources = "$DriveDir/results/crowd_sources_$Tag.csv"
@@ -88,14 +96,17 @@ try {
     }
 
     # 2. Mount Drive nếu chưa mount. Lần đầu mỗi session cần cấp quyền trên trình duyệt rồi nhấn Enter.
+    # Kiểm tra bằng ismount: nếu mount hỏng, ghi vào /content/drive chỉ tạo thư mục trên VM.
+    # colab drivemount có thể trả mã 0 dù mount lỗi, nên kiểm tra lại sau mỗi lần thử.
     $tmp = Join-Path $env:TEMP "colab_train_check.py"
-    [IO.File]::WriteAllText($tmp, "import os; print('MOUNTED' if os.path.isdir('/content/drive/MyDrive') else 'NO')",
+    [IO.File]::WriteAllText($tmp, "import os; print('MOUNTED' if os.path.ismount('/content/drive') else 'NO')",
                             (New-Object Text.UTF8Encoding($false)))
-    $mounted = (& colab exec -s $Session -f $tmp 2>&1) -join "`n"
-    if ($mounted -notmatch "MOUNTED") {
-        Write-Host ">> Mount Google Drive (cấp quyền trên trình duyệt, chọn đúng tài khoản, rồi nhấn Enter)..."
-        Run-Colab drivemount -s $Session
+    for ($try = 1; ((& colab exec -s $Session -f $tmp 2>&1) -join "`n") -notmatch "MOUNTED"; $try++) {
+        if ($try -gt 3) { throw "Không mount được Google Drive sau 3 lần thử" }
+        Write-Host ">> Mount Google Drive, lần $try (đợi trang Google báo xong, chọn đúng tài khoản, rồi mới nhấn Enter)..."
+        & colab drivemount -s $Session
     }
+    Write-Host ">> Đã mount Google Drive"
 
     # 3. Source code và file khán giả.
     Exec-Remote "import os; os.makedirs('$Remote/data/crowd', exist_ok=True); os.makedirs('$DriveDir/checkpoints', exist_ok=True); os.makedirs('$DriveDir/results', exist_ok=True)" 60
@@ -215,6 +226,23 @@ else:
 print(sorted(os.listdir(ckpt)))
 "@ 1800 1
 
+    # 5b. Mẫu khán giả từ bản thu khác cho bộ lọc trước khi tách.
+    $prefilterArg = ""
+    if ($Prefilter) {
+        Exec-Remote @"
+import os, pathlib, urllib.request
+os.chdir('$Remote')
+dest = pathlib.Path('data/crowd_profile/0000054_Initial_Applause.wav'); dest.parent.mkdir(parents=True, exist_ok=True)
+if not dest.is_file():
+    urllib.request.urlretrieve('https://huggingface.co/datasets/enricguso/crowdioset/resolve/main/train/events/0000054_Initial_Applause.wav', dest)
+print('mẫu khán giả khác:', dest, dest.stat().st_size, 'byte')
+"@ 600 1
+        $prefilterArg = ", '--prefilters', 'none', 'oracle', 'wiener', 'nmf', '--other-profile', 'data/crowd_profile/0000054_Initial_Applause.wav'"
+    }
+
+    if ($UseCheckpoint) {
+        Exec-Remote "import os; assert os.path.isfile('$Finetuned'), 'Không thấy $Finetuned'; print('dùng', '$Finetuned')" 60
+    } else {
     # 6. Train. Log ghi thẳng lên Drive.
     Write-Host ">> Train ($Steps bước)..."
     Exec-Remote @"
@@ -230,6 +258,7 @@ print(open('$TrainLog', encoding='utf-8').read()[-4000:])
 if r.returncode != 0:
     raise SystemExit('train.py lỗi, mã ' + str(r.returncode))
 "@ 3600
+    }
 
     # 7. Chấm U-Net gốc, U-Net fine-tune và BS-RoFormer trên cùng bài.
     Write-Host ">> Chấm trên split $Split..."
@@ -238,7 +267,7 @@ import os, subprocess
 os.chdir('$Remote')
 cmd = ['python', 'evaluate.py', '--data', 'data', '--checkpoints', '$DriveDir/checkpoints',
        '--backend-dir', 'backend', '--models', 'unet11k', 'unet_finetuned', 'bsroformer',
-       '--finetuned', '$Finetuned', '--split', '$Split', '--output', '$EvalDir']
+       '--finetuned', '$Finetuned', '--split', '$Split', '--output', '$EvalDir'$prefilterArg]
 r = subprocess.run(cmd, capture_output=True, text=True)
 print(r.stdout[-6000:]); print(r.stderr[-3000:])
 if r.returncode != 0:
@@ -248,9 +277,13 @@ if r.returncode != 0:
     # 8. Tải bản sao nhỏ về máy.
     Write-Host ">> Tải số liệu về $LocalOut ..."
     New-Item -ItemType Directory -Path $LocalOut | Out-Null
-    Run-Colab download -s $Session $TrainLog (Join-Path $LocalOut "train.log")
-    Run-Colab download -s $Session ($Finetuned -replace '\.pt$', '.json') (Join-Path $LocalOut "train.json")
-    foreach ($f in "matrix.csv", "phase.csv", "stft_check.json") {
+    if (-not $UseCheckpoint) {
+        Run-Colab download -s $Session $TrainLog (Join-Path $LocalOut "train.log")
+        Run-Colab download -s $Session ($Finetuned -replace '\.pt$', '.json') (Join-Path $LocalOut "train.json")
+    }
+    $evalFiles = @("matrix.csv", "phase.csv", "stft_check.json")
+    if ($Prefilter) { $evalFiles += "prefilter.csv" }
+    foreach ($f in $evalFiles) {
         Run-Colab download -s $Session "$EvalDir/$f" (Join-Path $LocalOut $f)
     }
     if ($Crowd) { Run-Colab download -s $Session $CrowdSources (Join-Path $LocalOut "crowd_sources.csv") }

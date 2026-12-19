@@ -1,9 +1,13 @@
 """Chạy thí nghiệm trên đoạn mô phỏng có tham chiếu và lưu số liệu cho báo cáo.
 
-Ba phần:
+Bốn phần:
 1. Kiểm tra STFT/iSTFT với mask bằng 1 (chồng lấp, độ dài, sai số).
 2. Pha bản trộn so với pha nguồn, khi giữ nguyên biên độ của nguồn.
 3. Ma trận: mô hình × SNR khán giả × (trước, sau spectral gate), chấm bằng SI-SDR.
+4. Tùy chọn --prefilters: lọc khán giả khỏi bản trộn trước khi tách, bằng một mẫu chỉ có
+   khán giả. "oracle" trừ đúng tín hiệu khán giả đã trộn (mức trần, chỉ có trong mô phỏng);
+   "wiener" và "nmf" dùng mẫu từ phần khác của cùng bản thu ("cung"), và nếu có
+   --other-profile thì cả một bản thu khác ("khac"). Kết quả lọc → prefilter.csv.
 
 Chọn tham số trên --split validation, sau đó mới chạy một lần với --split test.
 """
@@ -19,8 +23,8 @@ import numpy as np
 from scipy.signal import check_NOLA
 import torch
 
-from audio import (hann_window, istft, mix_crowd, prepare_music, read_audio, reduce_crowd,
-                   si_sdr, stft, write_audio)
+from audio import (hann_window, istft, mix_crowd, nmf_crowd, prepare_music, read_audio,
+                   reduce_crowd, si_sdr, stft, wiener_crowd, write_audio)
 from model import BSRoformerSeparator, SpleeterSeparator
 
 
@@ -106,6 +110,11 @@ def main():
     parser.add_argument("--split", choices=tuple(SPLITS), default="validation")
     parser.add_argument("--strengths", type=float, nargs="+", default=[0.3, 0.6],
                         help="Các mức spectral gate cần thử")
+    parser.add_argument("--prefilters", nargs="+", default=["none"],
+                        choices=("none", "oracle", "wiener", "nmf"),
+                        help="Lọc khán giả khỏi bản trộn trước khi tách")
+    parser.add_argument("--other-profile",
+                        help="Bản thu khán giả khác (vd. từ CrowdioSet) dùng làm mẫu cho wiener/nmf")
     parser.add_argument("--output", required=True, help="Thư mục kết quả mới")
     args = parser.parse_args()
 
@@ -128,12 +137,26 @@ def main():
     crowd = read_audio(crowd_path)[0]
 
     conditions = {}
+    crowd_start = None
     for snr in SNRS:
-        mixture, vocals, instrumental, _ = mix_crowd(
+        mixture, vocals, instrumental, info = mix_crowd(
             vocals_base, instrumental_base, crowd=None if snr is None else crowd, snr_db=snr,
             seed=SEED, split=args.split, crowd_source=None if snr is None else crowd_path)
         label = "khong_crowd" if snr is None else f"snr_{snr}"
         conditions[label] = (mixture, {"vocals": vocals, "instrumental": instrumental})
+        if snr is not None:
+            # Cùng seed và độ dài nên mọi mức SNR dùng cùng một đoạn khán giả.
+            crowd_start = info["crowd_start_sample"]
+
+    # Mẫu khán giả cho bộ lọc: phần dài hơn trong hai phần KHÔNG trùng với đoạn đã trộn vào,
+    # giống việc thu riêng tiếng khán giả lúc khác trong cùng buổi diễn.
+    length = len(vocals_base)
+    before, after = crowd[:crowd_start], crowd[crowd_start + length:]
+    profiles = {"cung": before if len(before) >= len(after) else after}
+    if len(profiles["cung"]) < 44100:
+        parser.error("Bản thu khán giả quá ngắn để lấy mẫu không trùng đoạn đã trộn")
+    if args.other_profile:
+        profiles["khac"] = read_audio(args.other_profile)[0][:30 * 44100]
 
     output.mkdir(parents=True)
     checks = check_reconstruction(conditions["khong_crowd"][0])
@@ -158,6 +181,35 @@ def main():
             write_audio(audio_dir / f"ref_{source}.wav", reference)
     write_csv(output / "phase.csv", phase_rows)
 
+    # Bản trộn đưa vào model, theo từng cách lọc trước. Chấm luôn bản đã lọc so với nhạc sạch.
+    inputs = {}
+    prefilter_rows = []
+    for label, (mixture, references) in conditions.items():
+        music = references["vocals"] + references["instrumental"]
+        candidates = {"none": lambda m=mixture: m}
+        if "oracle" in args.prefilters and label != "khong_crowd":
+            candidates["oracle"] = lambda m=music: m
+        for method, function in (("wiener", wiener_crowd), ("nmf", nmf_crowd)):
+            if method in args.prefilters:
+                for profile, sample in profiles.items():
+                    candidates[f"{method}_{profile}"] = (
+                        lambda f=function, m=mixture, s=sample: f(m, s))
+        for prefilter, make in candidates.items():
+            started = time.perf_counter()
+            filtered = make()
+            seconds = time.perf_counter() - started
+            inputs[label, prefilter] = filtered
+            if prefilter != "none":
+                write_audio(output / label / f"mixture_{prefilter}.wav", filtered)
+            prefilter_rows.append({"split": args.split, "dieu_kien": label, "loc_truoc": prefilter,
+                                   "si_sdr_nhac": si_sdr(music, filtered),
+                                   "giay_loc": round(seconds, 3)})
+    write_csv(output / "prefilter.csv", prefilter_rows)
+    print(f"\n{'điều kiện':12} {'lọc trước':14} {'SI-SDR nhạc':>12}")
+    for row in prefilter_rows:
+        score = "-" if row["si_sdr_nhac"] is None else f"{row['si_sdr_nhac']:.2f}"
+        print(f"{row['dieu_kien']:12} {row['loc_truoc']:14} {score:>12}")
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
     device_name = torch.cuda.get_device_name(0) if device == "cuda" else "CPU"
     rows = []
@@ -166,7 +218,8 @@ def main():
         try:
             # Lượt chạy nháp để lần đo đầu không tính cả thời gian khởi động GPU.
             separator.separate(conditions["khong_crowd"][0])
-            for label, (mixture, references) in conditions.items():
+            for (label, prefilter), mixture in inputs.items():
+                references = conditions[label][1]
                 synchronize(device)
                 started = time.perf_counter()
                 vocals, instrumental = separator.separate(mixture)
@@ -175,13 +228,16 @@ def main():
                 estimates = {"vocals": vocals, "instrumental": instrumental}
                 for source, estimate in estimates.items():
                     reference = references[source]
-                    write_audio(output / label / f"{name}_{source}_raw.wav", estimate)
+                    suffix = "raw" if prefilter == "none" else prefilter
+                    write_audio(output / label / f"{name}_{source}_{suffix}.wav", estimate)
                     raw = si_sdr(reference, estimate)
                     base = {"split": args.split, "mo_hinh": name, "dieu_kien": label,
-                            "nguon": source, "thiet_bi": device_name, "giay_tach": round(seconds, 3)}
+                            "loc_truoc": prefilter, "nguon": source, "thiet_bi": device_name,
+                            "giay_tach": round(seconds, 3)}
                     rows.append({**base, "strength": 0.0, "si_sdr": raw, "delta": 0.0,
                                  "giay_gate": 0.0})
-                    for strength in args.strengths:
+                    # Gate sau khi tách chỉ thử trên bản trộn chưa lọc, để so hai cách.
+                    for strength in (args.strengths if prefilter == "none" else ()):
                         # Gate tự ước lượng nhiễu từ đầu ra, không nhìn crowd tham chiếu.
                         gate_start = time.perf_counter()
                         cleaned = reduce_crowd(estimate, strength=strength)
@@ -196,13 +252,15 @@ def main():
         print(f"Xong {name}")
     write_csv(output / "matrix.csv", rows)
 
-    print(f"\n{'mô hình':15} {'điều kiện':12} {'nguồn':13} {'strength':>8} {'SI-SDR':>8} {'Δ':>7}")
+    print(f"\n{'mô hình':15} {'điều kiện':12} {'lọc trước':14} {'nguồn':13} {'strength':>8} "
+          f"{'SI-SDR':>8} {'Δ':>7}")
     for row in rows:
         score = "-" if row["si_sdr"] is None else f"{row['si_sdr']:.2f}"
         delta = "-" if row["delta"] is None else f"{row['delta']:+.2f}"
-        print(f"{row['mo_hinh']:15} {row['dieu_kien']:12} {row['nguon']:13} "
+        print(f"{row['mo_hinh']:15} {row['dieu_kien']:12} {row['loc_truoc']:14} {row['nguon']:13} "
               f"{row['strength']:8.1f} {score:>8} {delta:>7}")
-    print(f"\nĐã lưu vào {output}: matrix.csv, phase.csv, stft_check.json và các file WAV")
+    print(f"\nĐã lưu vào {output}: matrix.csv, prefilter.csv, phase.csv, stft_check.json "
+          "và các file WAV")
 
 
 if __name__ == "__main__":
